@@ -31,6 +31,20 @@ function findBinary() {
     return bundledBinary;
   }
 
+  // The modern `wasm-opt` npm package ships the Binaryen executable in a
+  // platform-specific optional dependency (`@wasm-opt/<platform>-<arch>`).
+  const platformPackageBinary = path.join(
+    projectRoot,
+    'node_modules',
+    '@wasm-opt',
+    `${process.platform}-${process.arch}`,
+    'bin',
+    executableName
+  );
+  if (existsSync(platformPackageBinary)) {
+    return platformPackageBinary;
+  }
+
   console.error(
     'wasm-opt binary not found. Install Binaryen (e.g. brew install binaryen) or ensure node_modules/wasm-opt installs its binary.'
   );

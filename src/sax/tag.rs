@@ -7,6 +7,12 @@ pub struct Tag {
     pub attributes: Vec<Attribute>,
     pub text_nodes: Vec<Text>,
     pub self_closing: bool,
+    /// `OpenTagStart` is emitted once the full name span is available, which
+    /// may be several writes after the first name byte for tiny chunks.
+    pub open_start_emitted: bool,
+    /// The opening `<` position/offset was captured at tag creation and must
+    /// not be overwritten by later re-entries into `open_tag`.
+    pub open_pos_captured: bool,
     pub open_start: [u64; 2],
     pub open_end: [u64; 2],
     pub close_start: [u64; 2],
@@ -23,6 +29,8 @@ impl Tag {
             attributes: Vec::new(),
             text_nodes: Vec::new(),
             self_closing: false,
+            open_start_emitted: false,
+            open_pos_captured: false,
 
             open_start,
             open_end: [0; 2],

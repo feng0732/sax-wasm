@@ -260,9 +260,25 @@ impl GraphemeClusters<'_> {
 
         // We've run out of bytes - deliver what we have
         // even though the ascii wasn't found but do not
-        // include a broken surrogate
+        // include a broken surrogate. Roll back the
+        // provisional line/character count for that
+        // incomplete trailing cluster so the persisted
+        // position matches the consumed prefix and the
+        // cluster is counted exactly once when the
+        // continuation arrives in the next write.
         if cursor > max_index {
+            let lead = unsafe { *ptr.add(cursor - len) };
             cursor -= len;
+            if lead == b'\n' {
+                line = line.saturating_sub(1);
+                character = 0;
+            } else {
+                character = character.saturating_sub(if grapheme_len(lead) != 4 {
+                    1
+                } else {
+                    2
+                });
+            }
         }
 
         // If the slice len is zero, return None
@@ -271,7 +287,7 @@ impl GraphemeClusters<'_> {
         }
 
         self.cursor = cursor;
-        self.last_cursor_pos = cursor - len;
+        self.last_cursor_pos = cursor.saturating_sub(len);
 
         self.last_line = mem::replace(&mut self.line, line);
         self.last_character = mem::replace(&mut self.character, character);
@@ -348,13 +364,25 @@ impl GraphemeClusters<'_> {
         }
         // We've run out of bytes - deliver what we have
         // even though the ascii wasn't found but do not
-        // include a broken surrogate
+        // include a broken surrogate. Undo the provisional
+        // count of the incomplete trailing cluster.
         if cursor > max_index {
+            let lead = unsafe { *ptr.add(cursor - len) };
             cursor -= len;
+            if lead == b'\n' {
+                line = line.saturating_sub(1);
+                character = 0;
+            } else {
+                character = character.saturating_sub(if grapheme_len(lead) != 4 {
+                    1
+                } else {
+                    2
+                });
+            }
         }
 
         self.cursor = cursor;
-        self.last_cursor_pos = cursor - len;
+        self.last_cursor_pos = cursor.saturating_sub(len);
         self.last_line = mem::replace(&mut self.line, line);
         self.last_character = mem::replace(&mut self.character, character);
 

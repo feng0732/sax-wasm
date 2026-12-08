@@ -110,6 +110,10 @@ pub struct SAXParser<'a> {
     tag: Tag,
     close_tag: Text,
     fragment: Vec<u8>,
+    // Number of leading `fragment` bytes already consumed by the state machine
+    // (the boundary-after-`<` marker carry). The UTF-8 split prefix is re-parsed
+    // and therefore contributes 0 skipped bytes.
+    fragment_skip: usize,
     // Combined input for split UTF-8 sequences must outlive deferred readers.
     retained_input: Vec<u8>,
 
@@ -118,7 +122,13 @@ pub struct SAXParser<'a> {
     source_ptr: *const u8,
     source_len: usize,
     end_offset: usize,
+    // Cumulative length of caller-supplied chunks (global offset of the current
+    // source slice's first byte at the start of a write).
     chunk_offset: u64,
+    // Global document offset of byte 0 of the parse window handed to the
+    // grapheme iterator. The window may prepend carried boundary bytes, so this
+    // can be smaller than `chunk_offset`.
+    window_base: u64,
 }
 
 impl<'a> SAXParser<'a> {
@@ -196,6 +206,7 @@ impl<'a> SAXParser<'a> {
             tag: Tag::new([0, 0]),
             close_tag: Text::new([0, 0]),
             fragment: Vec::new(),
+            fragment_skip: 0,
             retained_input: Vec::new(),
 
             // Position Tracking
@@ -204,6 +215,7 @@ impl<'a> SAXParser<'a> {
             source_ptr: ptr::null(),
             source_len: 0,
             chunk_offset: 0,
+            window_base: 0,
         }
     }
 
@@ -258,25 +270,40 @@ impl<'a> SAXParser<'a> {
     pub fn write(&mut self, source: &[u8]) {
         self.event_handler.clear_events();
         self.dispatched.clear();
+        let source_base = self.chunk_offset;
         let mut bytes = source;
 
-        let frag_len = self.fragment.len();
+        // Reassemble the parse window: carried boundary bytes first (a split
+        // UTF-8 prefix that must be re-parsed, and/or the '<' that introduced a
+        // tag when the previous write ended immediately after it), then the new
+        // chunk. Any carried prefix keeps span offsets and marker formulas whole
+        // across arbitrary chunk cuts.
+        let carry = mem::take(&mut self.fragment);
+        let carry_len = carry.len();
+        let skip_prefix = self.fragment_skip;
+        self.fragment_skip = 0;
         let mut vec = mem::take(&mut self.retained_input);
         vec.clear();
-        if frag_len != 0 {
-            let frag = mem::take(&mut self.fragment);
-            vec.reserve(frag_len + source.len());
-            vec.extend_from_slice(frag.as_slice());
+        if carry_len != 0 {
+            vec.reserve(carry_len + source.len());
+            vec.extend_from_slice(&carry);
             vec.extend_from_slice(source);
             bytes = vec.as_slice();
         }
 
+        // Global document offset of the window's first byte. All gc cursor based
+        // coordinates add `window_base`, never the caller chunk base, because the
+        // iterator indexes the possibly-prepended window.
+        self.window_base = source_base.saturating_sub(carry_len as u64);
         self.source_ptr = bytes.as_ptr();
         self.source_len = bytes.len();
 
         let mut gc = GraphemeClusters::new(bytes);
         gc.line = self.end_pos[0];
         gc.character = self.end_pos[1];
+        // The boundary '<' carry was already consumed by the state machine; skip
+        // it while still allowing span arithmetic to address those bytes.
+        gc.cursor = skip_prefix;
 
         while let Some(current) = gc.next() {
             self.process_grapheme(&mut gc, &current);
@@ -285,8 +312,33 @@ impl<'a> SAXParser<'a> {
         self.end_pos = [gc.line, gc.character];
         self.end_offset = gc.cursor;
 
+        // Retain the unconsumed trailing incomplete UTF-8 prefix for the next
+        // write (re-parsed). Otherwise, if this write ended right after the
+        // '<' that opens a tag, retain that single byte as an addressable
+        // prefix so constructs such as '<?target' keep their full marker span.
         if let Some(fragment) = gc.get_remaining_bytes() {
             self.fragment.extend_from_slice(fragment);
+        } else if self.state == State::LT {
+            self.fragment.push(b'<');
+            self.fragment_skip = 1;
+        }
+
+        // Bridge a declaration created on the buffered path whose body span is
+        // only captured at completion: if it is still open at this boundary and
+        // has no owned prefix yet, commit the consumed window suffix pinned at
+        // its creation cursor. The next (streaming) write appends the remainder.
+        if let Some(markup_entity) = self.markup_entity.as_mut() {
+            if markup_entity.value.is_empty() {
+                let (start, end) = markup_entity.header;
+                if end == 0 && start > 0 && start <= self.source_len {
+                    let commit_end = gc.cursor.min(self.source_len);
+                    if commit_end > start {
+                        let slice = unsafe { std::slice::from_raw_parts(self.source_ptr.add(start), commit_end - start) };
+                        markup_entity.value.extend_from_slice(slice);
+                    }
+                }
+                markup_entity.header = (0, 0);
+            }
         }
 
         self.hydrate();
@@ -376,6 +428,10 @@ impl<'a> SAXParser<'a> {
     /// parser.identity();
     /// ```
     pub fn identity(&mut self) {
+        // At EOF the zero offset refers to the end of the whole stream; the
+        // cumulative chunk counter equals the total document length because
+        // the last write already advanced it.
+        self.window_base = self.chunk_offset;
         // flush text at the EOF
         self.flush_text(self.end_pos[0], self.end_pos[1], 0);
         // Reset Configuration and State
@@ -398,6 +454,7 @@ impl<'a> SAXParser<'a> {
         self.tag = Tag::new([0, 0]);
         self.close_tag = Text::new([0, 0]);
         self.fragment.clear();
+        self.fragment_skip = 0;
         self.retained_input.clear();
 
         // Reset Position Tracking
@@ -406,6 +463,7 @@ impl<'a> SAXParser<'a> {
         self.source_ptr = ptr::null();
         self.source_len = 0;
         self.chunk_offset = 0;
+        self.window_base = 0;
     }
 
     /// Processes a grapheme cluster.
@@ -487,7 +545,7 @@ impl<'a> SAXParser<'a> {
             return;
         }
 
-        self.new_text(gc.line, gc.last_character, gc.last_cursor_pos);
+        self.new_text(gc.line, gc.last_character, gc.last_cursor_pos, gc.cursor);
     }
 
     fn less_than(&mut self, gc: &mut GraphemeClusters, current: &[u8]) {
@@ -513,7 +571,7 @@ impl<'a> SAXParser<'a> {
                 self.state = State::MarkupDecl;
 
                 let mut markup_decl = Text::new([gc.line, gc.last_character]);
-                markup_decl.byte_range.0 = (self.chunk_offset + gc.cursor as u64).saturating_sub(2);
+                markup_decl.byte_range.0 = (self.window_base + gc.cursor as u64).saturating_sub(2);
 
                 markup_decl.header = (gc.cursor.saturating_sub(1), gc.cursor);
                 markup_decl.value.extend_from_slice(&[b'<']);
@@ -535,7 +593,7 @@ impl<'a> SAXParser<'a> {
                 proc_inst.start = [gc.line, gc.character.saturating_sub(2)];
                 proc_inst.target.start = [gc.line, gc.character];
                 proc_inst.target.header = (gc.last_cursor_pos.saturating_sub(1), gc.cursor);
-                proc_inst.byte_range.0 = (self.chunk_offset + gc.cursor as u64).saturating_sub(2);
+                proc_inst.byte_range.0 = (self.window_base + gc.cursor as u64).saturating_sub(2);
                 self.proc_inst = Some(proc_inst);
             }
 
@@ -555,7 +613,7 @@ impl<'a> SAXParser<'a> {
                 // we don't want to process '< name' as an open tag.
                 // backup 2 graphemes (not bytes) since we might have gotten
                 // something like '< ' or '< *multi-bytes-grapheme*'
-                self.new_text(gc.line, gc.character, gc.last_cursor_pos);
+                self.new_text(gc.line, gc.character, gc.last_cursor_pos, gc.cursor);
             }
         }
 
@@ -565,23 +623,52 @@ impl<'a> SAXParser<'a> {
     }
 
     fn open_tag(&mut self, gc: &mut GraphemeClusters, current: &[u8]) {
-        self.tag.open_start = [gc.line, gc.character.saturating_sub(2)];
-        self.tag.byte_range.0 = (self.chunk_offset + gc.cursor as u64).saturating_sub(2);
+        if !self.tag.open_pos_captured {
+            self.tag.open_pos_captured = true;
+            self.tag.open_start = [gc.line, gc.character.saturating_sub(2)];
+            self.tag.byte_range.0 = (self.window_base + gc.cursor as u64).saturating_sub(2);
+        }
         let mut byte = current[0];
-        if !ascii_contains(TAG_NAME_END, byte) {
+        // A non-empty materialized name means the name already crossed a write
+        // boundary (end-of-write hydration stored its prefix). For byte-at-a-time
+        // chunks the header range cannot represent the leading window byte, so
+        // append the new name bytes directly to the owned name.
+        let name_crossed = !self.tag.name.is_empty();
+        let mut name_complete = ascii_contains(TAG_NAME_END, byte);
+        if !name_complete {
             if let Some((span, found)) = gc.take_until_one_found(TAG_NAME_END, true) {
-                byte = span[span.len() - 1];
-                self.tag.header.1 = if found {
-                    gc.last_cursor_pos
+                if !span.is_empty() {
+                    byte = span[span.len() - 1];
+                }
+                name_complete = found || ascii_contains(TAG_NAME_END, byte);
+                if name_crossed {
+                    self.tag.name.extend_from_slice(current);
+                    let mut body = span;
+                    if found && !span.is_empty() && ascii_contains(TAG_NAME_END, byte) {
+                        body = &body[..body.len() - 1];
+                    }
+                    self.tag.name.extend_from_slice(body);
+                    self.tag.header = (0, 0);
                 } else {
-                    gc.cursor
-                };
+                    self.tag.header.1 = if found {
+                        gc.last_cursor_pos
+                    } else {
+                        gc.cursor
+                    };
+                }
+            } else if name_crossed {
+                self.tag.name.extend_from_slice(current);
+                self.tag.header = (0, 0);
             } else {
                 self.tag.header.1 = gc.last_cursor_pos;
             }
         }
 
-        if self.events[Event::OpenTagStart] {
+        // Report OpenTagStart exactly once, once the complete name is known.
+        // With byte-at-a-time writes the name arrives over several writes;
+        // emitting on every re-entry produced duplicate, partial-name events.
+        if self.events[Event::OpenTagStart] && name_complete && !self.tag.open_start_emitted {
+            self.tag.open_start_emitted = true;
             if self.borrowed_events {
                 self.emit_borrowed(Event::OpenTagStart, Entity::Tag(&self.tag));
             } else {
@@ -649,7 +736,7 @@ impl<'a> SAXParser<'a> {
             gc.take_until_one_found(TEXT_END, false);
             if let Some(text) = &mut self.text {
                 text.header.1 = gc.cursor;
-                text.byte_range.1 = self.chunk_offset + gc.cursor as u64;
+                text.byte_range.1 = self.window_base + gc.cursor as u64;
             }
         }
     }
@@ -666,7 +753,7 @@ impl<'a> SAXParser<'a> {
         if text.header.0 == text.header.1 && text.value.is_empty() {
             return;
         }
-        text.byte_range.1 = self.chunk_offset + offset as u64;
+        text.byte_range.1 = self.window_base + offset as u64;
 
         let len = self.tags.len();
         // Store these only if we're interested in CloseTag events
@@ -684,6 +771,15 @@ impl<'a> SAXParser<'a> {
     }
 
     fn markup_decl(&mut self, gc: &mut GraphemeClusters, current: &[u8]) {
+        self.markup_decl_buffered(gc, current);
+    }
+
+    /// Boundary-robust opening-marker accumulation for declarations that span
+    /// writes. Bytes consumed by each dispatch are copied into the owned
+    /// accumulator, so window-relative header offsets cannot be re-based by a
+    /// write boundary.
+
+    fn markup_decl_buffered(&mut self, gc: &mut GraphemeClusters, current: &[u8]) {
         let byte = current[0];
         if !ascii_contains(ENTITY_CAPTURE_END, byte) {
             gc.take_until_one_found(ENTITY_CAPTURE_END, false);
@@ -691,7 +787,7 @@ impl<'a> SAXParser<'a> {
 
         let markup_decl = self.markup_decl.as_mut().unwrap();
         markup_decl.header.1 = gc.cursor;
-        markup_decl.byte_range.1 = self.chunk_offset + gc.cursor as u64;
+        markup_decl.byte_range.1 = self.window_base + gc.cursor as u64;
 
         let md_slice = markup_decl.get_value_slice(self.source_ptr, gc.byte_len);
         let sl_len = md_slice.len();
@@ -700,14 +796,14 @@ impl<'a> SAXParser<'a> {
             markup_decl.start = [gc.line, gc.character.saturating_sub(4)];
             markup_decl.value.clear();
             markup_decl.header = (gc.cursor, 0);
-            markup_decl.byte_range.1 = (self.chunk_offset + gc.cursor as u64).saturating_sub(4);
+            markup_decl.byte_range.1 = (self.window_base + gc.cursor as u64).saturating_sub(4);
             self.state = State::Comment;
             return;
         }
 
         if sl_len >= 9 && ascii_compare(&md_slice[..9], b"<![CDATA[") {
             markup_decl.start = [gc.line, gc.character.saturating_sub(9)];
-            markup_decl.byte_range.1 = (self.chunk_offset + gc.cursor as u64).saturating_sub(9);
+            markup_decl.byte_range.1 = (self.window_base + gc.cursor as u64).saturating_sub(9);
             // skip over the <![CDATA[
             markup_decl.value.clear();
             markup_decl.header = (gc.cursor, 0);
@@ -717,7 +813,7 @@ impl<'a> SAXParser<'a> {
 
         if sl_len >= 9 && ascii_compare(&md_slice[..9], b"<!DOCTYPE") {
             markup_decl.start = [gc.line, gc.character.saturating_sub(9)];
-            markup_decl.byte_range.1 = (self.chunk_offset + gc.cursor as u64).saturating_sub(9);
+            markup_decl.byte_range.1 = (self.window_base + gc.cursor as u64).saturating_sub(9);
             // skip over the <!DOCTYPE and any whitespace after it
             gc.skip_whitespace();
             markup_decl.value.clear();
@@ -733,7 +829,7 @@ impl<'a> SAXParser<'a> {
         };
         if bytes_to_check != b"<!-" && bytes_to_check != b"<![" && !ascii_compare(b"<!D", bytes_to_check) {
             let mut markup_entity = Text::new([gc.line, gc.character.saturating_sub(2)]);
-            markup_entity.byte_range.1 = (self.chunk_offset + gc.cursor as u64).saturating_sub(2);
+            markup_entity.byte_range.1 = (self.window_base + gc.cursor as u64).saturating_sub(2);
             // skip over the <! and any whitespace afterwards
             gc.skip_whitespace();
             markup_entity.header = (gc.cursor, 0);
@@ -748,6 +844,10 @@ impl<'a> SAXParser<'a> {
     }
 
     fn comment(&mut self, gc: &mut GraphemeClusters, current: &[u8]) {
+        self.comment_buffered(gc, current);
+    }
+
+    fn comment_buffered(&mut self, gc: &mut GraphemeClusters, current: &[u8]) {
         let byte = current[0];
 
         if byte != b'>' {
@@ -760,7 +860,7 @@ impl<'a> SAXParser<'a> {
         let markup_decl = self.markup_decl.as_mut().unwrap();
 
         markup_decl.header.1 = gc.cursor;
-        markup_decl.byte_range.1 = self.chunk_offset + gc.cursor as u64;
+        markup_decl.byte_range.1 = self.window_base + gc.cursor as u64;
 
         let markup_slice = markup_decl.get_value_slice(self.source_ptr, gc.byte_len);
         let len = markup_slice.len();
@@ -770,7 +870,9 @@ impl<'a> SAXParser<'a> {
             markup_decl.end = [gc.line, gc.character];
             if self.events[Event::Comment] && markup_decl.hydrate(self.source_ptr) {
                 let mut markup_decl = Box::new(self.markup_decl.take().unwrap());
-                markup_decl.value.truncate(markup_decl.value.len() - 3); // remove '-->'
+                if markup_decl.value.len() >= 3 {
+                    markup_decl.value.truncate(markup_decl.value.len() - 3); // remove '-->'
+                }
                 self.event_handler.handle_event(Event::Comment, Entity::Text(&markup_decl));
                 self.dispatched.push(Dispatched::Text(markup_decl));
             }
@@ -782,6 +884,10 @@ impl<'a> SAXParser<'a> {
     }
 
     fn cdata(&mut self, gc: &mut GraphemeClusters, current: &[u8]) {
+        self.cdata_buffered(gc, current);
+    }
+
+    fn cdata_buffered(&mut self, gc: &mut GraphemeClusters, current: &[u8]) {
         if current[0] != b'>' {
             gc.take_until(b'>', true);
         }
@@ -792,7 +898,7 @@ impl<'a> SAXParser<'a> {
 
         let markup_decl = self.markup_decl.as_mut().unwrap();
         markup_decl.header.1 = gc.cursor;
-        markup_decl.byte_range.1 = self.chunk_offset + gc.cursor as u64;
+        markup_decl.byte_range.1 = self.window_base + gc.cursor as u64;
 
         let markup_slice = markup_decl.get_value_slice(self.source_ptr, gc.byte_len);
         let len = markup_slice.len();
@@ -801,7 +907,9 @@ impl<'a> SAXParser<'a> {
             markup_decl.end = [gc.line, gc.character];
             if self.events[Event::Cdata] && markup_decl.hydrate(self.source_ptr) {
                 let mut markup_decl = Box::new(self.markup_decl.take().unwrap());
-                markup_decl.value.truncate(markup_decl.value.len() - 3); // remove ]]>
+                if markup_decl.value.len() >= 3 {
+                    markup_decl.value.truncate(markup_decl.value.len() - 3); // remove ]]>
+                }
                 self.event_handler.handle_event(Event::Cdata, Entity::Text(&markup_decl));
                 self.dispatched.push(Dispatched::Text(markup_decl));
             }
@@ -817,7 +925,7 @@ impl<'a> SAXParser<'a> {
         }
         let text = self.markup_decl.as_mut().unwrap();
         text.header.1 = gc.cursor;
-        text.byte_range.1 = self.chunk_offset + gc.cursor as u64;
+        text.byte_range.1 = self.window_base + gc.cursor as u64;
         let complete = text.borrow_value(self.source_ptr, self.source_len).ends_with(terminator);
         if complete {
             text.end = [gc.line, gc.character];
@@ -836,19 +944,15 @@ impl<'a> SAXParser<'a> {
         true
     }
 
-    /// DOCTYPE can be simple:
-    ///
-    /// <!DOCTYPE message SYSTEM "message.dtd">
-    ///
-    /// or contain entities:
-    ///
-    /// <!DOCTYPE address [
-    ///   <!ELEMENT address (name,company,phone)>
-    ///   <!ELEMENT name (#P_CDATA)>
-    ///   <!ELEMENT company (#P_CDATA)>
-    ///   <!ELEMENT phone (#P_CDATA)>
-    /// ]>
     fn doctype(&mut self, gc: &mut GraphemeClusters, current: &[u8]) {
+        self.doctype_buffered(gc, current);
+    }
+
+    /// Boundary-robust DOCTYPE handling. The Doctype event carries the root
+    /// name token (the same slice the buffered header protocol captures); the
+    /// internal subset's declarations are emitted separately as entities.
+
+    fn doctype_buffered(&mut self, gc: &mut GraphemeClusters, current: &[u8]) {
         let mut byte = current[0];
 
         // determine where to stop taking bytes for
@@ -859,7 +963,7 @@ impl<'a> SAXParser<'a> {
             }
             let markup_decl = self.markup_decl.as_mut().unwrap();
             markup_decl.header.1 = gc.cursor;
-            markup_decl.byte_range.1 = self.chunk_offset + gc.cursor as u64;
+            markup_decl.byte_range.1 = self.window_base + gc.cursor as u64;
         }
 
         if !DOCTYPE_END.contains(&byte) {
@@ -873,7 +977,7 @@ impl<'a> SAXParser<'a> {
             self.state = State::Entity;
             let mut markup_entity = Text::new([gc.line, gc.character]);
             markup_entity.header.0 = gc.cursor;
-            markup_entity.byte_range.0 = self.chunk_offset + gc.cursor as u64;
+            markup_entity.byte_range.0 = self.window_base + gc.cursor as u64;
 
             self.markup_entity = Some(markup_entity);
             return;
@@ -887,7 +991,9 @@ impl<'a> SAXParser<'a> {
                 self.emit_borrowed(Event::Doctype, Entity::Text(&markup_decl));
             } else if self.events[Event::Doctype] && markup_decl.hydrate(self.source_ptr) {
                 let mut markup_decl = Box::new(markup_decl);
-                markup_decl.value.truncate(markup_decl.value.len() - 1); // remove '>' or '['
+                if !markup_decl.value.is_empty() {
+                    markup_decl.value.truncate(markup_decl.value.len() - 1); // remove '>' or '['
+                }
 
                 self.event_handler.handle_event(Event::Doctype, Entity::Text(&markup_decl));
                 self.dispatched.push(Dispatched::Text(markup_decl));
@@ -897,24 +1003,48 @@ impl<'a> SAXParser<'a> {
     }
 
     fn entity(&mut self, gc: &mut GraphemeClusters, current: &[u8]) {
+        self.entity_buffered(gc, current);
+    }
+
+    /// Boundary-robust accumulation of a <!ENTITY>/<!ELEMENT> declaration body
+    /// (the bytes between the opening `!` and the closing `>`).
+
+    fn entity_buffered(&mut self, gc: &mut GraphemeClusters, current: &[u8]) {
         let mut byte = current[0];
+        let mut scanned: Option<&[u8]> = None;
 
         if byte != b'>' {
             if let Some((span, _)) = gc.take_until(b'>', true) {
-                byte = span[span.len() - 1];
+                if !span.is_empty() {
+                    byte = span[span.len() - 1];
+                }
+                scanned = Some(span);
             }
         }
 
-        if byte == b'>' {
-            let mut markup_entity = Box::new(self.markup_entity.take().unwrap());
-            markup_entity.header.1 = gc.cursor.saturating_sub(1);
-            markup_entity.byte_range.1 = (self.chunk_offset + gc.cursor as u64).saturating_sub(1);
+        // Accumulate the declaration body directly so it survives arbitrary
+        // write boundaries (the completion header range is window-relative and
+        // cannot be re-based after a boundary hydrate).
+        if let Some(markup_entity) = self.markup_entity.as_mut() {
+            markup_entity.value.extend_from_slice(current);
+            if let Some(span) = scanned {
+                markup_entity.value.extend_from_slice(span);
+            }
+            markup_entity.header = (0, 0);
+        }
 
+        if byte == b'>' {
+            let mut markup_entity = self.markup_entity.take().unwrap();
+            // The accumulated run includes the terminating '>'.
+            if markup_entity.value.last() == Some(&b'>') {
+                markup_entity.value.pop();
+            }
+            markup_entity.header = (0, 0);
+            markup_entity.byte_range.1 = (self.window_base + gc.cursor as u64).saturating_sub(1);
             markup_entity.end = [gc.line, gc.character.saturating_sub(1)];
 
-            if self.events[Event::Declaration] && self.borrowed_events && markup_entity.value.is_empty() && markup_entity.can_hydrate() {
-                self.emit_borrowed(Event::Cdata, Entity::Text(&markup_entity));
-            } else if self.events[Event::Declaration] && markup_entity.hydrate(self.source_ptr) {
+            if self.events[Event::Declaration] {
+                let markup_entity = Box::new(markup_entity);
                 self.event_handler.handle_event(Event::Cdata, Entity::Text(&markup_entity));
                 self.dispatched.push(Dispatched::Text(markup_entity));
             }
@@ -942,7 +1072,7 @@ impl<'a> SAXParser<'a> {
 
         let proc_inst = self.proc_inst.as_mut().unwrap();
         proc_inst.target.header.1 = gc.cursor;
-        proc_inst.target.byte_range.1 = self.chunk_offset + gc.cursor as u64;
+        proc_inst.target.byte_range.1 = self.window_base + gc.cursor as u64;
 
         match byte {
             b'>' => {
@@ -974,7 +1104,7 @@ impl<'a> SAXParser<'a> {
         }
 
         proc_inst.content.header.1 = gc.cursor;
-        proc_inst.content.byte_range.1 = self.chunk_offset + gc.cursor as u64;
+        proc_inst.content.byte_range.1 = self.window_base + gc.cursor as u64;
 
         if byte != b'>' {
             return;
@@ -992,7 +1122,7 @@ impl<'a> SAXParser<'a> {
         if self.borrowed_events && proc_inst.target.value.is_empty() && proc_inst.content.value.is_empty() {
             proc_inst.end = [gc.line, gc.character];
             proc_inst.content.end = [gc.line, gc.character.saturating_sub(2)];
-            proc_inst.byte_range.1 = self.chunk_offset + gc.cursor as u64;
+            proc_inst.byte_range.1 = self.window_base + gc.cursor as u64;
             proc_inst.target.trim_borrowed(2, 0);
             proc_inst.content.trim_borrowed(0, 2);
             self.emit_borrowed(Event::ProcessingInstruction, Entity::ProcInst(&proc_inst));
@@ -1004,7 +1134,7 @@ impl<'a> SAXParser<'a> {
         if self.events[Event::ProcessingInstruction] {
             proc_inst.end = [gc.line, gc.character];
             proc_inst.content.end = [gc.line, gc.character.saturating_sub(2)];
-            proc_inst.byte_range.1 = self.chunk_offset + gc.cursor as u64;
+            proc_inst.byte_range.1 = self.window_base + gc.cursor as u64;
 
             proc_inst.target.value.drain(..2); // remove '<?'
             proc_inst.content.value.truncate(proc_inst.content.value.len().saturating_sub(2)); // remove '?>'
@@ -1027,7 +1157,7 @@ impl<'a> SAXParser<'a> {
         if byte < 33 {
             return;
         }
-        self.attribute.byte_range.0 = (self.chunk_offset + gc.cursor as u64).saturating_sub(1);
+        self.attribute.byte_range.0 = (self.window_base + gc.cursor as u64).saturating_sub(1);
         match byte {
             b'>' => {
                 self.process_open_tag(false, gc);
@@ -1038,7 +1168,7 @@ impl<'a> SAXParser<'a> {
             _ => {
                 self.attribute.name.start = [gc.line, gc.character.saturating_sub(1)];
                 self.attribute.name.header.0 = gc.last_cursor_pos;
-                self.attribute.name.byte_range.0 = (self.chunk_offset + gc.cursor as u64).saturating_sub(1);
+                self.attribute.name.byte_range.0 = (self.window_base + gc.cursor as u64).saturating_sub(1);
                 self.state = State::AttribName;
                 self.attribute_name(gc, current);
             }
@@ -1049,7 +1179,7 @@ impl<'a> SAXParser<'a> {
         match current[0] {
             b'=' => {
                 self.attribute.name.end = [gc.line, gc.character.saturating_sub(1)];
-                self.attribute.name.byte_range.1 = (self.chunk_offset + gc.cursor as u64).saturating_sub(1);
+                self.attribute.name.byte_range.1 = (self.window_base + gc.cursor as u64).saturating_sub(1);
                 self.state = State::AttribValue;
             }
             b'>' => {
@@ -1065,7 +1195,7 @@ impl<'a> SAXParser<'a> {
                     self.attribute.name.end = [gc.line, gc.character.saturating_sub(1)];
                 }
                 self.attribute.name.header.1 = gc.last_cursor_pos;
-                self.attribute.name.byte_range.1 = self.chunk_offset + gc.last_cursor_pos as u64;
+                self.attribute.name.byte_range.1 = self.window_base + gc.last_cursor_pos as u64;
                 self.state = State::AttribNameSawWhite;
                 self.attribute_name_saw_white(gc, current);
             }
@@ -1073,7 +1203,7 @@ impl<'a> SAXParser<'a> {
                 gc.take_until_one_found(ATTRIBUTE_NAME_END, false);
                 self.attribute.name.end = [gc.line, gc.character];
                 self.attribute.name.header.1 = gc.cursor;
-                self.attribute.name.byte_range.1 = self.chunk_offset + gc.cursor as u64;
+                self.attribute.name.byte_range.1 = self.window_base + gc.cursor as u64;
             }
         }
     }
@@ -1101,7 +1231,7 @@ impl<'a> SAXParser<'a> {
             _ => {
                 self.attribute.name.start = [gc.line, gc.character.saturating_sub(1)];
                 self.attribute.name.header.0 = gc.last_cursor_pos;
-                self.attribute.name.byte_range.0 = self.chunk_offset + gc.last_cursor_pos as u64;
+                self.attribute.name.byte_range.0 = self.window_base + gc.last_cursor_pos as u64;
                 self.state = State::AttribName;
                 self.attribute_name(gc, current);
             }
@@ -1116,7 +1246,7 @@ impl<'a> SAXParser<'a> {
         }
         self.attribute.value.start = [gc.line, gc.character];
         self.attribute.value.header.0 = gc.cursor;
-        self.attribute.value.byte_range.0 = self.chunk_offset + gc.cursor as u64;
+        self.attribute.value.byte_range.0 = self.window_base + gc.cursor as u64;
         if first_byte == b'"' || first_byte == b'\'' {
             self.quote = first_byte;
             self.state = State::AttribValueQuoted;
@@ -1131,7 +1261,7 @@ impl<'a> SAXParser<'a> {
             self.brace_ct += 1;
         } else {
             self.attribute.value.header.0 = gc.last_cursor_pos;
-            self.attribute.value.byte_range.0 = self.chunk_offset + gc.last_cursor_pos as u64;
+            self.attribute.value.byte_range.0 = self.window_base + gc.last_cursor_pos as u64;
             // subtract 1 to account for the lack of a quote
             self.attribute.value.start = [gc.line, gc.character.saturating_sub(1)];
             self.state = State::AttribValueUnquoted;
@@ -1149,7 +1279,7 @@ impl<'a> SAXParser<'a> {
             } else {
                 header_1
             };
-            self.attribute.value.byte_range.1 = (self.chunk_offset + gc.cursor as u64).saturating_sub(1);
+            self.attribute.value.byte_range.1 = (self.window_base + gc.cursor as u64).saturating_sub(1);
             self.process_attribute(gc);
             self.quote = 0;
             self.state = State::AttribValueClosed;
@@ -1169,7 +1299,7 @@ impl<'a> SAXParser<'a> {
             self.state = State::OpenTagSlash;
         } else {
             self.attribute.name.header.0 = gc.last_cursor_pos;
-            self.attribute.name.byte_range.0 = self.chunk_offset + gc.last_cursor_pos as u64;
+            self.attribute.name.byte_range.0 = self.window_base + gc.last_cursor_pos as u64;
             self.attribute.byte_range.0 = self.attribute.name.byte_range.0;
             self.state = State::AttribName;
             self.attribute.name.start = [gc.line, gc.character.saturating_sub(1)];
@@ -1179,23 +1309,45 @@ impl<'a> SAXParser<'a> {
 
     #[cold]
     fn attribute_value_unquoted(&mut self, gc: &mut GraphemeClusters, current: &[u8]) {
-        let mut byte = current[0];
-        if byte < 33 {
+        let cur = current[0];
+        let mut byte = cur;
+        // A whitespace cluster arriving directly marks the end of the value.
+        // Finalize the attribute instead of dropping it and misreading the next
+        // attribute as a continuation.
+        if cur < 33 {
+            self.attribute.value.header.1 = gc.last_cursor_pos;
+            self.attribute.value.byte_range.1 = self.window_base + gc.last_cursor_pos as u64;
+            self.process_attribute(gc);
+            self.state = State::Attrib;
             gc.skip_whitespace();
             return;
         }
-        if !ATTRIBUTE_NAME_END.contains(&byte) {
+        // A '>' cluster arriving directly closes the tag; the value (already
+        // accumulated across writes) is complete.
+        if cur == b'>' {
+            self.attribute.value.header.1 = gc.last_cursor_pos;
+            self.attribute.value.byte_range.1 = self.window_base + gc.last_cursor_pos as u64;
+            self.process_attribute(gc);
+            self.process_open_tag(false, gc);
+            return;
+        }
+        if !ATTRIBUTE_NAME_END.contains(&cur) {
             let mut attr_end = false;
 
             if let Some((span, found)) = gc.take_until_one_found(ATTRIBUTE_VALUE_END, false) {
-                byte = span[span.len() - 1];
+                if !span.is_empty() {
+                    byte = span[span.len() - 1];
+                }
                 attr_end = found;
             }
             self.attribute.value.header.1 = gc.cursor;
-            self.attribute.value.byte_range.1 = gc.cursor as u64;
+            self.attribute.value.byte_range.1 = self.window_base + gc.cursor as u64;
             self.attribute.value.end = [gc.line, gc.character];
 
-            if !attr_end && current[0] != byte {
+            // The terminator was not reached in this window: keep the state and
+            // let end-of-write hydration commit the prefix; the next write
+            // continues the same unquoted value.
+            if !attr_end {
                 return;
             }
         }
@@ -1210,7 +1362,7 @@ impl<'a> SAXParser<'a> {
 
     fn process_attribute(&mut self, gc: &mut GraphemeClusters) {
         let mut attr = mem::replace(&mut self.attribute, Attribute::new());
-        attr.byte_range.1 = self.chunk_offset + gc.cursor as u64;
+        attr.byte_range.1 = self.window_base + gc.cursor as u64;
         let retain = self.events[Event::OpenTag] || self.events[Event::CloseTag] || self.events[Event::CloseTagSignal];
         if !self.events[Event::Attribute] {
             if retain {
@@ -1248,7 +1400,7 @@ impl<'a> SAXParser<'a> {
         let mut tag = mem::replace(&mut self.tag, Tag::new([0, 0]));
         tag.self_closing = self_closing;
         tag.open_end = [gc.line, gc.character];
-        tag.byte_range.1 = self.chunk_offset + gc.cursor as u64;
+        tag.byte_range.1 = self.window_base + gc.cursor as u64;
 
         // A self-closing tag never enters the stack. Its event snapshots must
         // remain immutable for the remainder of this write.
@@ -1324,7 +1476,7 @@ impl<'a> SAXParser<'a> {
             if tag_name == close_tag_name {
                 tag.close_start = self.tag.close_start;
                 tag.close_end = [gc.line, gc.character];
-                tag.byte_range.1 = self.chunk_offset + gc.cursor as u64;
+                tag.byte_range.1 = self.window_base + gc.cursor as u64;
                 found = true;
                 tag_index = i;
                 break;
@@ -1401,11 +1553,15 @@ impl<'a> SAXParser<'a> {
         gc.take_until_one_found(&[b'{', b'}'], false);
     }
 
-    fn new_text(&mut self, line: u64, character: u64, offset: usize) {
+    fn new_text(&mut self, line: u64, character: u64, offset: usize, end: usize) {
         if self.text.is_none() && (self.events[Event::Text] || self.events[Event::CloseTag] || self.events[Event::CloseTagSignal]) {
             let mut text = Text::new([line, character]);
-            text.header = (offset, offset);
-            text.byte_range.0 = self.chunk_offset + offset as u64;
+            // Capture the full first cluster range. A later text scan extends
+            // `header.1`; if this cluster is the only one in the write (common
+            // for byte-at-a-time chunks around a reassembled UTF-8 sequence),
+            // end-of-write hydration must still commit all of its bytes.
+            text.header = (offset, end);
+            text.byte_range.0 = self.window_base + offset as u64;
             self.text = Some(text);
         }
 
@@ -1877,28 +2033,90 @@ mod tests {
             assert_eq!(tags.len(), 2, "At iteration i={}, expected exactly 2 tags, got {}", i, tags.len());
             assert_eq!(tags[0].name, b"a", "At iteration i={}, first tag name should be 'a', got {:?}", i, tags[0].name);
             assert_eq!(tags[1].name, b"div", "At iteration i={}, second tag name should be 'div', got {:?}", i, tags[1].name);
-            assert_eq!(tags[0].close_start[1], 48, "At iteration i={}, first tag close start position should be 39, got {}", i, tags[0].close_start[1]);
-            assert_eq!(tags[1].close_start[1], 61, "At iteration i={}, second tag close start position should be 52, got {}", i, tags[1].close_start[1]);
+            assert_eq!(
+                tags[0].close_start[1], 48,
+                "At iteration i={}, first tag close start position should be 39, got {}",
+                i, tags[0].close_start[1]
+            );
+            assert_eq!(
+                tags[1].close_start[1], 61,
+                "At iteration i={}, second tag close start position should be 52, got {}",
+                i, tags[1].close_start[1]
+            );
             // Check tag attributes
-            assert_eq!(tags[0].attributes.len(), 1, "At iteration i={}, <a> tag should have 1 attribute, got {}", i, tags[0].attributes.len());
-            assert_eq!(tags[0].attributes[0].name.value, b"href", "At iteration i={}, <a> tag attribute name should be 'href', got {:?}", i, tags[0].attributes[0].name.value);
-            assert_eq!(tags[0].attributes[0].value.value, b"http://github.com", "At iteration i={}, <a> tag attribute value should be 'http://github.com', got {:?}", i, tags[0].attributes[0].value.value);
-            assert_eq!(tags[1].attributes.len(), 1, "At iteration i={}, <div> tag should have 1 attribute, got {}", i, tags[1].attributes.len());
-            assert_eq!(tags[1].attributes[0].name.value, b"empty", "At iteration i={}, <div> tag attribute name should be 'empty', got {:?}", i, tags[1].attributes[0].name.value);
-            assert_eq!(tags[1].attributes[0].value.value, b"", "At iteration i={}, <div> tag attribute value should be empty, got {:?}", i, tags[1].attributes[0].value.value);
+            assert_eq!(
+                tags[0].attributes.len(),
+                1,
+                "At iteration i={}, <a> tag should have 1 attribute, got {}",
+                i,
+                tags[0].attributes.len()
+            );
+            assert_eq!(
+                tags[0].attributes[0].name.value, b"href",
+                "At iteration i={}, <a> tag attribute name should be 'href', got {:?}",
+                i, tags[0].attributes[0].name.value
+            );
+            assert_eq!(
+                tags[0].attributes[0].value.value, b"http://github.com",
+                "At iteration i={}, <a> tag attribute value should be 'http://github.com', got {:?}",
+                i, tags[0].attributes[0].value.value
+            );
+            assert_eq!(
+                tags[1].attributes.len(),
+                1,
+                "At iteration i={}, <div> tag should have 1 attribute, got {}",
+                i,
+                tags[1].attributes.len()
+            );
+            assert_eq!(
+                tags[1].attributes[0].name.value, b"empty",
+                "At iteration i={}, <div> tag attribute name should be 'empty', got {:?}",
+                i, tags[1].attributes[0].name.value
+            );
+            assert_eq!(
+                tags[1].attributes[0].value.value, b"",
+                "At iteration i={}, <div> tag attribute value should be empty, got {:?}",
+                i, tags[1].attributes[0].value.value
+            );
             // Check texts
             assert_eq!(texts.len(), 2, "At iteration i={}, expected exactly 2 text elements, got {}", i, texts.len());
             assert_eq!(&texts[0].value, b"GitHub", "At iteration i={}, first text value should be 'GitHub', got {:?}", i, texts[0].value);
-            assert_eq!(&texts[0].start, &[0, 42], "At iteration i={}, first text start position should be [0, 33], got {:?}", i, texts[0].start);
+            assert_eq!(
+                &texts[0].start,
+                &[0, 42],
+                "At iteration i={}, first text start position should be [0, 33], got {:?}",
+                i,
+                texts[0].start
+            );
             assert_eq!(&texts[0].end, &[0, 48], "At iteration i={}, first text end position should be [0, 39], got {:?}", i, texts[0].end);
-            assert_eq!(&texts[1].value, b"</orphan>", "At iteration i={}, second text value should be '</orphan>', got {:?}", i, texts[1].value);
+            assert_eq!(
+                &texts[1].value, b"</orphan>",
+                "At iteration i={}, second text value should be '</orphan>', got {:?}",
+                i, texts[1].value
+            );
             // Check attributes
             let attrs = event_handler.attributes.borrow();
             assert_eq!(attrs.len(), 2, "At iteration i={}, expected exactly 2 attributes, got {}", i, attrs.len());
-            assert_eq!(attrs[0].name.value, b"empty", "At iteration i={}, first attribute name should be 'empty', got {:?}", i, attrs[0].name.value);
-            assert_eq!(attrs[0].value.value, b"", "At iteration i={}, first attribute value should be empty, got {:?}", i, attrs[0].value.value);
-            assert_eq!(attrs[1].name.value, b"href", "At iteration i={}, second attribute name should be 'href', got {:?}", i, attrs[1].name.value);
-            assert_eq!(attrs[1].value.value, b"http://github.com", "At iteration i={}, second attribute value should be 'http://github.com', got {:?}", i, attrs[1].value.value);
+            assert_eq!(
+                attrs[0].name.value, b"empty",
+                "At iteration i={}, first attribute name should be 'empty', got {:?}",
+                i, attrs[0].name.value
+            );
+            assert_eq!(
+                attrs[0].value.value, b"",
+                "At iteration i={}, first attribute value should be empty, got {:?}",
+                i, attrs[0].value.value
+            );
+            assert_eq!(
+                attrs[1].name.value, b"href",
+                "At iteration i={}, second attribute name should be 'href', got {:?}",
+                i, attrs[1].name.value
+            );
+            assert_eq!(
+                attrs[1].value.value, b"http://github.com",
+                "At iteration i={}, second attribute value should be 'http://github.com', got {:?}",
+                i, attrs[1].value.value
+            );
         }
         Ok(())
     }
@@ -2514,5 +2732,4 @@ the plugin
         let text: Vec<u8> = tags[0].text_nodes.iter().flat_map(|t| t.value.clone()).collect();
         assert_eq!(text, b"beforeafter");
     }
-
 }
